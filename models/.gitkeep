@@ -1,0 +1,3 @@
+# models/
+# Trained model checkpoints are saved here during training (Day 2).
+# This directory is tracked in git (empty placeholder), but .pth files are gitignored.

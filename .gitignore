@@ -8,6 +8,8 @@ daily_progress/
 # Data (large — download separately; kept in dataset/ folder)
 dataset/
 
+data/
+
 # Model weights
 models/*.pth
 models/*.pt

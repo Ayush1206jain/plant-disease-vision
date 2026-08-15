@@ -1,0 +1,3 @@
+# reports/
+# Generated plots and metrics CSVs are saved here.
+# This directory is tracked in git (empty placeholder), but large .png/.csv files may be gitignored.
