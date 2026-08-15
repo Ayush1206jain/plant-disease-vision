@@ -3,10 +3,12 @@ utils.py — Shared Utilities for VisionServe
 ============================================
 
 Provides:
-- set_seed()          : global reproducibility helper
-- inspect_dataset()   : class distribution analysis + imbalance detection
-- plot_class_dist()   : bar chart of class distribution
-- show_sample_images(): grid display of random samples per class
+- set_seed()             : global reproducibility helper
+- inspect_dataset()      : class distribution analysis + imbalance detection
+- plot_class_distribution(): bar chart of class distribution
+- show_sample_images()   : grid display of random samples per class
+- plot_training_curves() : loss + accuracy vs epoch curves (added Day 2)
+- verify_dataloader()    : shape/dtype sanity check on a DataLoader
 """
 
 import random
@@ -302,3 +304,118 @@ def verify_dataloader(
             f"(expected roughly [-3, 3])"
         )
     print(f"[verify] '{split_name}' DataLoader OK.\n")
+
+
+# ─── Training curve plotter ───────────────────────────────────────────────────
+
+def plot_training_curves(
+    history: dict,
+    save_path: str = "reports/training_curves.png",
+    title: str = "Training Curves",
+    figsize: Tuple[int, int] = (13, 5),
+    show: bool = False,
+) -> None:
+    """
+    Plot and save training loss + accuracy curves from a history dict.
+
+    Parameters
+    ----------
+    history : dict
+        Must contain keys: 'train_loss', 'val_loss', 'train_acc', 'val_acc'.
+        Each value is a list of floats, one entry per epoch.
+        This is the dict returned directly by ``run_training()``.
+    save_path : str
+        Where to write the PNG (default 'reports/training_curves.png').
+        Parent directory is created if it does not exist.
+    title : str
+        Overall figure title.
+    figsize : Tuple[int, int]
+        Matplotlib figure size in inches.
+    show : bool
+        Whether to call plt.show() after saving.  Set True for notebooks,
+        False for headless training runs.
+
+    Why two panels?
+    ---------------
+    Loss and accuracy tell complementary stories:
+    - Loss is differentiable and what the optimizer actually minimises;
+      its shape reveals learning rate issues (spikes) or saturation (flat).
+    - Accuracy is what we care about for deployment and is easier to
+      communicate to non-ML stakeholders.
+    Showing both lets you spot cases where loss keeps dropping but accuracy
+    plateaus — a sign the model is calibrating logit magnitudes rather than
+    learning new discriminative features.
+
+    The train/val gap on both panels is the primary overfitting diagnostic:
+    - Gap widens early -> high variance, need more regularisation.
+    - Both curves flat and high -> underfitting, need more capacity or LR.
+    - Curves track each other closely -> well-regularised, healthy training.
+    """
+    matplotlib.use("Agg")  # Non-interactive backend; safe for scripts/servers
+
+    epochs = list(range(1, len(history["train_loss"]) + 1))
+
+    fig, (ax_loss, ax_acc) = plt.subplots(1, 2, figsize=figsize)
+    fig.suptitle(title, fontsize=14, fontweight="bold", y=1.02)
+
+    # ── Left panel: Loss ──────────────────────────────────────────────────────
+    ax_loss.plot(epochs, history["train_loss"], "o-", color="#2196F3",
+                 linewidth=2, markersize=4, label="Train loss")
+    ax_loss.plot(epochs, history["val_loss"],   "s--", color="#FF5722",
+                 linewidth=2, markersize=4, label="Val loss")
+    ax_loss.set_xlabel("Epoch", fontsize=11)
+    ax_loss.set_ylabel("Cross-Entropy Loss", fontsize=11)
+    ax_loss.set_title("Loss", fontsize=12, fontweight="semibold")
+    ax_loss.legend(fontsize=10)
+    ax_loss.grid(True, alpha=0.3)
+    ax_loss.set_xlim(left=1)
+
+    # Annotate best val loss
+    best_val_loss_ep = int(np.argmin(history["val_loss"])) + 1
+    best_val_loss    = min(history["val_loss"])
+    ax_loss.axvline(x=best_val_loss_ep, color="#FF5722", linestyle=":", alpha=0.5)
+    ax_loss.annotate(
+        f"best\n{best_val_loss:.4f}",
+        xy=(best_val_loss_ep, best_val_loss),
+        xytext=(best_val_loss_ep + 0.5, best_val_loss + 0.05),
+        fontsize=8, color="#FF5722",
+    )
+
+    # ── Right panel: Accuracy ─────────────────────────────────────────────────
+    train_acc_pct = [a * 100 for a in history["train_acc"]]
+    val_acc_pct   = [a * 100 for a in history["val_acc"]]
+
+    ax_acc.plot(epochs, train_acc_pct, "o-", color="#2196F3",
+                linewidth=2, markersize=4, label="Train acc")
+    ax_acc.plot(epochs, val_acc_pct,   "s--", color="#FF5722",
+                linewidth=2, markersize=4, label="Val acc")
+    ax_acc.set_xlabel("Epoch", fontsize=11)
+    ax_acc.set_ylabel("Accuracy (%)", fontsize=11)
+    ax_acc.set_title("Accuracy", fontsize=12, fontweight="semibold")
+    ax_acc.legend(fontsize=10)
+    ax_acc.grid(True, alpha=0.3)
+    ax_acc.set_xlim(left=1)
+    ax_acc.set_ylim(0, 105)
+
+    # Annotate best val accuracy
+    best_val_acc_ep = int(np.argmax(history["val_acc"])) + 1
+    best_val_acc    = max(val_acc_pct)
+    ax_acc.axvline(x=best_val_acc_ep, color="#FF5722", linestyle=":", alpha=0.5)
+    ax_acc.annotate(
+        f"best\n{best_val_acc:.1f}%",
+        xy=(best_val_acc_ep, best_val_acc),
+        xytext=(best_val_acc_ep + 0.4, best_val_acc - 8),
+        fontsize=8, color="#FF5722",
+    )
+
+    plt.tight_layout()
+
+    # Save
+    os.makedirs(os.path.dirname(os.path.abspath(save_path)), exist_ok=True)
+    plt.savefig(save_path, dpi=150, bbox_inches="tight")
+    print(f"[plot] Training curves saved -> {save_path}")
+
+    if show:
+        plt.show()
+    plt.close(fig)
+
