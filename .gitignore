@@ -5,6 +5,9 @@
 plan/
 daily_progress/
 
+# README pushed only when project is complete
+README.md
+
 # Data (large — download separately; kept in dataset/ folder)
 dataset/
 
