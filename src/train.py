@@ -1,40 +1,39 @@
 """
-train.py — Training Loop for VisionServe
-=========================================
+train.py — Training & Evaluation Loop for VisionServe
+======================================================
 
-Implements a configurable, device-agnostic training loop for the ResNet-18
-baseline (and any compatible model).  Key design choices:
+Implements a configurable, device-agnostic training loop compatible with
+any torchvision-style model (ResNet-18, EfficientNet-B0, etc.).
 
-- **Two-phase fine-tuning**: starts in 'feature_extract' mode (only the new
-  FC head trains) for a warm-up period, then unfreezes the full backbone for
-  end-to-end fine-tuning with a lower learning rate.  This avoids clobbering
-  the pretrained features in the first few epochs when gradients are large.
+Key design choices:
 
-- **Checkpoint on val accuracy, not val loss**: val accuracy is directly
-  interpretable and aligns with our deployment goal.  Val loss can decrease
-  while accuracy plateaus if the model adjusts logit magnitudes; using
-  accuracy gives a cleaner early-stopping signal.
+- **Two-phase fine-tuning**: warm-up epochs train only the classification
+  head; subsequent epochs unfreeze the full backbone at a 10x lower LR.
+  Prevents catastrophic forgetting of pretrained ImageNet features.
 
-- **Early stopping**: halts training if val accuracy does not improve for
-  `patience` consecutive epochs — prevents wasting compute and saves the best
-  generalising weights rather than the most-overfit ones.
+- **Checkpoint on val accuracy**: directly optimises the deployment metric.
+  Val loss can decrease while accuracy plateaus (logit magnitude adjustment),
+  so accuracy gives a cleaner early-stopping signal.
 
-- **Device-agnostic**: accepts a `device` argument ('cpu', 'cuda', 'mps').
-  No hardcoded CUDA; callers decide the device.  Defaults to CUDA if
-  available, then MPS, then CPU.
+- **Early stopping**: halts if val accuracy does not improve for `patience`
+  consecutive epochs.
 
-- **AdamW + CosineAnnealingLR**: AdamW applies weight decay correctly
-  (unlike vanilla Adam's L2 penalty which conflates weight decay with the
-  adaptive learning rate).  CosineAnnealing smoothly decays LR to near-zero,
-  avoiding the cliff of step-decay and often converging to a better minimum.
+- **Device-agnostic**: auto-detects CUDA > MPS > CPU; no hardcoded device.
+
+- **AdamW + CosineAnnealingLR**: correct decoupled weight decay; smooth LR
+  decay avoids step-decay cliffs.
+
+- **evaluate_test_set()** (Day 3): full held-out test evaluation with
+  accuracy, macro precision/recall/F1, and per-class breakdown via sklearn.
 
 Usage (CLI):
     python src/train.py --data_root data/plantvillage --epochs 15 --device cuda
-    python src/train.py --data_root data/plantvillage --smoke_test   # quick check first
+    python src/train.py --data_root data/plantvillage --smoke_test
 
 Usage (import):
-    from src.train import run_training
+    from src.train import run_training, evaluate_test_set
     history = run_training(model, train_loader, val_loader, ...)
+    results = evaluate_test_set(model, test_loader, device)
 """
 
 import argparse
@@ -381,6 +380,126 @@ def load_checkpoint(
         f"epoch={epoch} | val_acc={val_acc*100:.2f}%"
     )
     return model, epoch, val_acc
+
+
+# ─── Test-set evaluation (Day 3) ──────────────────────────────────────────────────────
+
+@torch.no_grad()
+def evaluate_test_set(
+    model: nn.Module,
+    test_loader: DataLoader,
+    device: torch.device,
+    class_names: Optional[List[str]] = None,
+) -> Dict[str, object]:
+    """
+    Run full evaluation on the held-out test set and compute classification
+    metrics using sklearn.metrics.
+
+    Why a separate function from evaluate_one_epoch()?
+    --------------------------------------------------
+    evaluate_one_epoch() is designed for use *inside* the training loop:
+    it returns only (loss, accuracy) quickly.  evaluate_test_set() is run
+    *once* after training on the final held-out split and computes the full
+    suite of metrics needed for the Day 3 comparison report:
+      - Overall accuracy
+      - Macro precision / recall / F1  (unweighted average over all classes)
+      - Per-class precision, recall, F1, support
+    Macro averaging treats all classes equally regardless of size — the
+    right choice for a multi-class problem where we care about performance
+    on every disease category, not just the most common ones.
+
+    Why NOT use val accuracy from training for the final number?
+    -----------------------------------------------------------
+    The validation set was used during training to drive early stopping and
+    checkpoint selection.  Using it for the final reported accuracy would be
+    optimistically biased — the checkpoint was explicitly chosen to maximise
+    val accuracy.  The held-out test set was *never* seen during training or
+    model selection, so it gives an unbiased estimate of production accuracy.
+
+    Parameters
+    ----------
+    model       : nn.Module   — loaded from the best checkpoint.
+    test_loader : DataLoader  — the test split (shuffle=False, no augmentation).
+    device      : torch.device
+    class_names : List[str], optional
+        Human-readable class labels for the per-class report.
+        If None, integer indices are used as labels.
+
+    Returns
+    -------
+    results : dict with keys:
+        'accuracy'          : float   — overall top-1 accuracy in [0, 1]
+        'macro_precision'   : float
+        'macro_recall'      : float
+        'macro_f1'          : float
+        'per_class_report'  : str    — sklearn classification_report string
+        'all_preds'         : List[int]  — all predicted class indices
+        'all_labels'        : List[int]  — all ground-truth class indices
+    """
+    try:
+        from sklearn.metrics import (
+            accuracy_score,
+            precision_score,
+            recall_score,
+            f1_score,
+            classification_report,
+        )
+    except ImportError as exc:
+        raise ImportError(
+            "sklearn is required for evaluate_test_set(). "
+            "Install it with: pip install scikit-learn"
+        ) from exc
+
+    model.eval()
+    model = model.to(device)
+
+    all_preds:  List[int] = []
+    all_labels: List[int] = []
+
+    for images, labels in tqdm(
+        test_loader, desc="  Test ", leave=False, dynamic_ncols=True
+    ):
+        images = images.to(device, non_blocking=True)
+        logits = model(images)
+        preds  = logits.argmax(dim=1).cpu().tolist()
+        all_preds.extend(preds)
+        all_labels.extend(labels.tolist())
+
+    # ── Compute metrics ─────────────────────────────────────────────────────
+    accuracy   = accuracy_score(all_labels, all_preds)
+    macro_prec = precision_score(all_labels, all_preds, average="macro", zero_division=0)
+    macro_rec  = recall_score(all_labels,   all_preds, average="macro", zero_division=0)
+    macro_f1   = f1_score(all_labels,       all_preds, average="macro", zero_division=0)
+
+    target_names = class_names if class_names else None
+    report = classification_report(
+        all_labels, all_preds,
+        target_names=target_names,
+        zero_division=0,
+    )
+
+    # ── Print summary ────────────────────────────────────────────────────────
+    print(f"\n{'='*62}")
+    print(f"  Test Set Evaluation")
+    print(f"{'='*62}")
+    print(f"  Samples           : {len(all_labels):,}")
+    print(f"  Accuracy          : {accuracy*100:.2f}%")
+    print(f"  Macro Precision   : {macro_prec*100:.2f}%")
+    print(f"  Macro Recall      : {macro_rec*100:.2f}%")
+    print(f"  Macro F1-score    : {macro_f1*100:.2f}%")
+    print(f"{'='*62}")
+    print(f"\nPer-class report:\n")
+    print(report)
+
+    return {
+        "accuracy":         accuracy,
+        "macro_precision":  macro_prec,
+        "macro_recall":     macro_rec,
+        "macro_f1":         macro_f1,
+        "per_class_report": report,
+        "all_preds":        all_preds,
+        "all_labels":       all_labels,
+    }
 
 
 # ─── Smoke-test DataLoader builder ───────────────────────────────────────────

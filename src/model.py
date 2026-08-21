@@ -1,24 +1,31 @@
 """
-model.py — ResNet-18 Model Factory for Transfer Learning
-=========================================================
+model.py — Model Factories for Transfer Learning (ResNet-18 & EfficientNet-B0)
+===============================================================================
 
-Design decisions:
-- Loads weights pretrained on ImageNet from torchvision (via the new
-  ``weights`` API introduced in torchvision 0.13+, which is more explicit
-  than the deprecated ``pretrained=True`` flag).
-- Two fine-tuning modes are supported:
-    "feature_extract" — freeze all backbone layers, train only the new
-        classification head. Best when data is small (<5 k images) and the
-        source domain (ImageNet) is close to the target domain.
-    "full_finetune"   — unfreeze all layers, train end-to-end with a small
-        learning rate.  Best when you have enough data and want to adapt
-        the backbone features to domain-specific patterns.
-  For PlantVillage (~54 k images) a common strategy is to start with
-  feature_extract for a few warm-up epochs, then switch to full_finetune
-  — the Day 2 training script will handle that schedule.
-- The original FC layer (512 → 1000) is replaced with a new Linear layer
-  (512 → num_classes) whose weights are randomly initialised. Only this new
-  layer has require_grad=True in feature_extract mode.
+Provides two drop-in model builders with an identical interface:
+  build_resnet18()       — ResNet-18 backbone (Day 2 baseline)
+  build_efficientnet_b0() — EfficientNet-B0 backbone (Day 3 comparison)
+
+Design decisions shared by both builders:
+- Loads weights pretrained on ImageNet via the torchvision ``weights`` API
+  (torchvision 0.13+), which is more explicit than the deprecated
+  ``pretrained=True`` flag.
+- Two fine-tuning modes:
+    "feature_extract" — freeze the entire backbone; only the new
+        classification head trains.  Best for small datasets or when the
+        source domain (ImageNet) is very close to the target domain.
+    "full_finetune"   — all layers trainable; backbone uses a 10x lower LR
+        than the head to avoid catastrophic forgetting.
+  For PlantVillage (~54 k images) we start with feature_extract for a
+  warm-up period then switch to full_finetune — run_training() handles this.
+- The original classification head is replaced with Linear(in_features,
+  num_classes) with requires_grad=True regardless of finetune_mode.
+
+ResNet-18 vs EfficientNet-B0 at a glance:
+  ResNet-18      : ~11.2 M params, residual blocks, simpler architecture.
+  EfficientNet-B0: ~5.3 M params, compound-scaled, MBConv blocks — often
+                   better accuracy/parameter ratio at the cost of slightly
+                   slower inference due to depthwise separable convolutions.
 """
 
 from typing import Literal
@@ -26,7 +33,7 @@ from typing import Literal
 import torch
 import torch.nn as nn
 from torchvision import models
-from torchvision.models import ResNet18_Weights
+from torchvision.models import ResNet18_Weights, EfficientNet_B0_Weights
 
 
 # ─── Fine-tuning mode type alias ─────────────────────────────────────────────
@@ -89,6 +96,83 @@ def build_resnet18(
     return model
 
 
+def build_efficientnet_b0(
+    num_classes: int,
+    finetune_mode: FineTuneMode = "feature_extract",
+    pretrained: bool = True,
+) -> nn.Module:
+    """
+    Build an EfficientNet-B0 model ready for fine-tuning on a custom dataset.
+
+    Mirrors build_resnet18() exactly so it is a drop-in replacement in any
+    training script that calls build_resnet18().  The only structural
+    difference is the head attribute name: EfficientNet uses
+    ``model.classifier`` (a Sequential of [Dropout, Linear]) rather than
+    ``model.fc`` (a single Linear layer in ResNet).
+
+    Head replacement:
+        Original : model.classifier = Sequential(Dropout(p=0.2), Linear(1280, 1000))
+        Replaced : model.classifier = Sequential(Dropout(p=0.2), Linear(1280, num_classes))
+
+    Why keep the Dropout?
+        EfficientNet's original head already uses p=0.2 dropout before the
+        linear layer.  Preserving it maintains the regularisation that was
+        tuned alongside the architecture — removing it would require
+        re-tuning weight decay to compensate.
+
+    Why EfficientNet-B0 for comparison?
+        - B0 is the smallest EfficientNet variant (~5.3 M params vs
+          ResNet-18's ~11.2 M), making the comparison fair in terms of
+          inference cost.
+        - EfficientNet uses compound scaling (depth + width + resolution
+          scaled jointly) vs ResNet's residual blocks — a fundamentally
+          different architectural philosophy.
+        - B0 on PlantVillage typically matches or exceeds ResNet-18
+          accuracy with fewer parameters, which is the main story for
+          the Day 3 model selection decision.
+
+    Parameters
+    ----------
+    num_classes : int
+        Number of target classes (e.g. 38 for PlantVillage).
+    finetune_mode : {"feature_extract", "full_finetune"}
+        Same semantics as build_resnet18().
+    pretrained : bool
+        Whether to load ImageNet-pretrained weights (default True).
+
+    Returns
+    -------
+    model : nn.Module
+        EfficientNet-B0 with modified classification head, gradient flags set.
+    """
+    # --- Load pretrained weights --------------------------------------------
+    weights = EfficientNet_B0_Weights.DEFAULT if pretrained else None
+    model   = models.efficientnet_b0(weights=weights)
+
+    # --- Apply gradient freezing based on finetune_mode --------------------
+    if finetune_mode == "feature_extract":
+        # Freeze ALL parameters; only the new head will be trainable.
+        _set_requires_grad(model, requires_grad=False)
+    elif finetune_mode == "full_finetune":
+        _set_requires_grad(model, requires_grad=True)
+    else:
+        raise ValueError(
+            f"Unknown finetune_mode: '{finetune_mode}'. "
+            "Choose 'feature_extract' or 'full_finetune'."
+        )
+
+    # --- Replace the final classification layer ----------------------------
+    # EfficientNet-B0 head: model.classifier = Sequential(Dropout(0.2), Linear(1280, 1000))
+    # We preserve the Dropout and only replace the Linear output dimension.
+    in_features = model.classifier[1].in_features   # 1280 for EfficientNet-B0
+    model.classifier[1] = nn.Linear(in_features, num_classes)
+    # The new Linear's parameters have requires_grad=True by default —
+    # correct for both feature_extract and full_finetune modes.
+
+    return model
+
+
+
 # ─── Utility helpers ─────────────────────────────────────────────────────────
 
 def _set_requires_grad(model: nn.Module, requires_grad: bool) -> None:
@@ -126,21 +210,36 @@ def print_model_summary(model: nn.Module, model_name: str = "ResNet-18") -> None
 # ─── Quick smoke-test ────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
-    # Sanity check: build model, run a dummy forward pass
+    # Sanity check: build both models and run dummy forward passes
     NUM_CLASSES = 38  # PlantVillage default
-
-    print("--- Feature-extract mode ---")
-    model_fe = build_resnet18(num_classes=NUM_CLASSES, finetune_mode="feature_extract")
-    print_model_summary(model_fe, model_name="ResNet-18 (feature_extract)")
-
-    print("--- Full fine-tune mode ---")
-    model_ft = build_resnet18(num_classes=NUM_CLASSES, finetune_mode="full_finetune")
-    print_model_summary(model_ft, model_name="ResNet-18 (full_finetune)")
-
-    # Verify output shape with a dummy batch (batch=4, C=3, H=224, W=224)
     dummy_input = torch.randn(4, 3, 224, 224)
+
+    # ── ResNet-18 ─────────────────────────────────────────────────────────────
+    print("--- ResNet-18: feature_extract ---")
+    rn_fe = build_resnet18(num_classes=NUM_CLASSES, finetune_mode="feature_extract")
+    print_model_summary(rn_fe, model_name="ResNet-18 (feature_extract)")
+
+    print("--- ResNet-18: full_finetune ---")
+    rn_ft = build_resnet18(num_classes=NUM_CLASSES, finetune_mode="full_finetune")
+    print_model_summary(rn_ft, model_name="ResNet-18 (full_finetune)")
+
     with torch.no_grad():
-        out = model_fe(dummy_input)
-    print(f"Output shape: {out.shape}")  # Expected: torch.Size([4, 38])
-    assert out.shape == (4, NUM_CLASSES), "Output shape mismatch!"
-    print("Smoke test passed.")
+        out_rn = rn_fe(dummy_input)
+    assert out_rn.shape == (4, NUM_CLASSES), f"ResNet-18 shape mismatch: {out_rn.shape}"
+    print(f"ResNet-18 output: {tuple(out_rn.shape)}  OK")
+
+    # ── EfficientNet-B0 ───────────────────────────────────────────────────────
+    print("\n--- EfficientNet-B0: feature_extract ---")
+    en_fe = build_efficientnet_b0(num_classes=NUM_CLASSES, finetune_mode="feature_extract")
+    print_model_summary(en_fe, model_name="EfficientNet-B0 (feature_extract)")
+
+    print("--- EfficientNet-B0: full_finetune ---")
+    en_ft = build_efficientnet_b0(num_classes=NUM_CLASSES, finetune_mode="full_finetune")
+    print_model_summary(en_ft, model_name="EfficientNet-B0 (full_finetune)")
+
+    with torch.no_grad():
+        out_en = en_fe(dummy_input)
+    assert out_en.shape == (4, NUM_CLASSES), f"EfficientNet-B0 shape mismatch: {out_en.shape}"
+    print(f"EfficientNet-B0 output: {tuple(out_en.shape)}  OK")
+
+    print("\nAll model smoke tests passed.")

@@ -3,12 +3,13 @@ utils.py — Shared Utilities for VisionServe
 ============================================
 
 Provides:
-- set_seed()             : global reproducibility helper
-- inspect_dataset()      : class distribution analysis + imbalance detection
+- set_seed()               : global reproducibility helper
+- inspect_dataset()        : class distribution analysis + imbalance detection
+- check_class_imbalance()  : focused imbalance check returning (counts, ratio) (Day 3)
 - plot_class_distribution(): bar chart of class distribution
-- show_sample_images()   : grid display of random samples per class
-- plot_training_curves() : loss + accuracy vs epoch curves (added Day 2)
-- verify_dataloader()    : shape/dtype sanity check on a DataLoader
+- show_sample_images()     : grid display of random samples per class
+- plot_training_curves()   : loss + accuracy vs epoch curves (Day 2)
+- verify_dataloader()      : shape/dtype sanity check on a DataLoader
 """
 
 import random
@@ -134,6 +135,121 @@ def inspect_dataset(
         )
 
     return class_counts
+
+
+# ─── Class-imbalance focused check ────────────────────────────────────────────────────
+
+def check_class_imbalance(
+    root: str,
+    imbalance_threshold: float = 3.0,
+) -> Tuple[Dict[str, int], float]:
+    """
+    Count images per class folder and assess class imbalance.
+
+    Purpose
+    -------
+    A focused function for Day 3's imbalance decision gate:
+    call it once before training EfficientNet-B0 to decide whether
+    to add WeightedRandomSampler or class-weighted CrossEntropyLoss.
+
+    Unlike inspect_dataset() (which is a broad dataset explorer),
+    this function is designed to be called programmatically:
+        counts, ratio = check_class_imbalance(root)
+        if ratio > 3.0:
+            # build WeightedRandomSampler ...
+
+    Parameters
+    ----------
+    root : str
+        Dataset root directory (folder containing one subfolder per class).
+    imbalance_threshold : float
+        If max_count / min_count exceeds this value, a recommendation to
+        use WeightedRandomSampler is printed.  Default 3.0 is a widely-used
+        rule of thumb; a 3x ratio means the rarest class appears 3x less
+        often, which is enough to bias a model trained with uniform sampling.
+
+    Returns
+    -------
+    class_counts : Dict[str, int]
+        {class_name: image_count} sorted descending by count.
+    ratio : float
+        max_count / min_count across all classes.
+
+    Why WeightedRandomSampler over class-weighted loss?
+    ---------------------------------------------------
+    Both approaches address imbalance, but they differ in mechanism:
+    - WeightedRandomSampler re-balances at the *data level*: it oversamples
+      rare classes so each mini-batch has a roughly uniform class distribution.
+      The loss function stays standard CrossEntropyLoss.
+    - Class-weighted CrossEntropyLoss re-balances at the *loss level*: rare
+      classes get higher loss weights so the gradient signal is proportionally
+      larger.  The data distribution in each batch is unchanged.
+
+    For PlantVillage specifically:
+    - The dataset has mild imbalance (ratio ~1.4x) — well below the 3x
+      threshold, so neither technique is typically needed.
+    - If you use a custom subset with higher imbalance, WeightedRandomSampler
+      is generally preferred because it prevents the model from ever seeing
+      a batch dominated by the majority class.
+    """
+    if not os.path.isdir(root):
+        raise FileNotFoundError(f"Dataset root not found: {root}")
+
+    # ── Count images per class using ImageFolder discovery ────────────────────
+    full_ds      = datasets.ImageFolder(root=root)
+    idx_to_class = {v: k for k, v in full_ds.class_to_idx.items()}
+    counter      = Counter(label for _, label in full_ds.samples)
+
+    class_counts: Dict[str, int] = {
+        idx_to_class[idx]: count
+        for idx, count in sorted(counter.items(), key=lambda x: -x[1])
+    }
+
+    counts  = list(class_counts.values())
+    total   = sum(counts)
+    n_cls   = len(counts)
+    max_cnt = max(counts)
+    min_cnt = min(counts)
+    ratio   = max_cnt / max(min_cnt, 1)
+
+    # ── Print sorted table ─────────────────────────────────────────────────────
+    print(f"\n{'='*60}")
+    print(f"  Class Imbalance Check")
+    print(f"{'='*60}")
+    print(f"  Root           : {root}")
+    print(f"  Total images   : {total:,}")
+    print(f"  Classes        : {n_cls}")
+    print(f"  Max count      : {max_cnt:,}  ({100*max_cnt/total:.1f}%)")
+    print(f"  Min count      : {min_cnt:,}  ({100*min_cnt/total:.1f}%)")
+    print(f"  Max/Min ratio  : {ratio:.2f}x  (threshold: {imbalance_threshold}x)")
+    print(f"{'='*60}")
+    print(f"\n{'Rank':<5} {'Class':<45} {'Count':>7} {'%':>6}")
+    print("-" * 65)
+    for rank, (cls_name, cnt) in enumerate(class_counts.items(), start=1):
+        print(f"{rank:<5} {cls_name:<45} {cnt:>7,} {100*cnt/total:>5.1f}%")
+
+    # ── Imbalance verdict ───────────────────────────────────────────────────
+    print()
+    if ratio > imbalance_threshold:
+        print(
+            f"[WARNING] Imbalance ratio {ratio:.2f}x exceeds threshold {imbalance_threshold}x."
+        )
+        print("  Recommendation: use WeightedRandomSampler in the training DataLoader.")
+        print("  Example:")
+        print("    from torch.utils.data import WeightedRandomSampler")
+        print("    counts_list = [class_counts[c] for c in dataset.classes]")
+        print("    weights     = 1.0 / torch.tensor(counts_list, dtype=torch.float)")
+        print("    sample_wts  = weights[[label for _, label in dataset.samples]]")
+        print("    sampler     = WeightedRandomSampler(sample_wts, len(sample_wts))")
+        print("    # Pass sampler= to DataLoader, remove shuffle=True")
+    else:
+        print(
+            f"[OK] Imbalance ratio {ratio:.2f}x is within acceptable range "
+            f"(threshold: {imbalance_threshold}x)."
+        )
+        print("  Standard uniform DataLoader sampling is fine. No action needed.")
+
+    return class_counts, ratio
 
 
 # ─── Visualisation helpers ───────────────────────────────────────────────────
