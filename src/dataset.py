@@ -16,13 +16,16 @@ Design decisions:
 - ImageNet normalisation (mean / std) is used because the pretrained
   weights were optimised for those statistics; applying it here keeps
   activations in the same range the backbone expects.
+- WeightedRandomSampler (Day 3+) is optionally applied to the training
+  loader when class imbalance exceeds the 3x threshold.  val/test loaders
+  are always left unweighted so evaluation reflects the true distribution.
 """
 
 import os
 from typing import Tuple, List, Optional
 
 import torch
-from torch.utils.data import Dataset, DataLoader, Subset
+from torch.utils.data import Dataset, DataLoader, Subset, WeightedRandomSampler
 from torchvision import datasets, transforms
 from sklearn.model_selection import train_test_split
 
@@ -149,6 +152,92 @@ class PlantVillageDataset(Dataset):
         return self._base[index]
 
 
+# ─── Weighted sampler factory ────────────────────────────────────────────────
+
+def build_weighted_sampler(
+    dataset: Dataset,
+    class_counts: dict,
+) -> WeightedRandomSampler:
+    """
+    Build a WeightedRandomSampler that inversely weights each sample by its
+    class frequency, so minority classes are oversampled during training.
+
+    Each sample's weight = 1 / count_of_its_class.  All samples in the
+    same class get the same weight, so on average every class contributes
+    equally to each mini-batch regardless of how many raw images it has.
+
+    Why replacement=True?
+    ---------------------
+    Minority classes have fewer unique images than majority classes.  To
+    give them equal batch representation, they must be drawn more times
+    than they have distinct images — i.e., with replacement.  Without
+    replacement, the sampler would run out of minority-class indices before
+    a full epoch of majority-class images, which defeats the purpose.
+
+    Why not class-weighted CrossEntropyLoss instead?
+    -------------------------------------------------
+    Both approaches correct for imbalance, but via different mechanisms:
+    - WeightedRandomSampler rebalances at the *data level*: each mini-batch
+      has a roughly uniform class distribution, so the model sees rare
+      classes as frequently as common ones throughout training.
+    - Class-weighted loss rebalances at the *gradient level*: rare classes
+      receive a larger loss multiplier, but the model still processes
+      imbalanced batches — majority-class images still dominate the forward
+      pass and batch statistics (e.g. BatchNorm running mean/std).
+    For severe imbalance (>10x ratio), oversampling via WeightedRandomSampler
+    is generally more effective because it shapes what the model *sees*, not
+    just how hard it gets penalised for mistakes.
+
+    Parameters
+    ----------
+    dataset : Dataset
+        The training Subset returned by ``build_splits``.  Must expose a
+        ``.dataset.samples`` attribute (true for Subset wrapping ImageFolder).
+    class_counts : dict
+        {class_name: image_count} as returned by ``check_class_imbalance()``
+        or ``inspect_dataset()`` in utils.py.
+
+    Returns
+    -------
+    sampler : WeightedRandomSampler
+        Drop-in replacement for shuffle=True in the training DataLoader.
+        Pass as ``sampler=sampler`` and omit ``shuffle=True``.
+    """
+    # Resolve the underlying ImageFolder from a Subset wrapper
+    base_dataset = dataset.dataset if isinstance(dataset, Subset) else dataset
+    indices      = dataset.indices  if isinstance(dataset, Subset) else list(range(len(dataset)))
+
+    # Build a per-class weight tensor: weight[class_idx] = 1 / count
+    # class_counts is keyed by class name; map to the integer class indices
+    # using the ImageFolder's class_to_idx mapping.
+    class_to_idx: dict = base_dataset.class_to_idx
+    num_classes        = len(class_to_idx)
+
+    # Initialise all weights to 1.0 (fallback for any class not in class_counts)
+    class_weights = torch.ones(num_classes, dtype=torch.float)
+    for class_name, count in class_counts.items():
+        if class_name in class_to_idx and count > 0:
+            class_weights[class_to_idx[class_name]] = 1.0 / count
+
+    # Assign each sample in the training split its class weight
+    sample_weights = torch.tensor(
+        [class_weights[base_dataset.samples[i][1]].item() for i in indices],
+        dtype=torch.float,
+    )
+
+    sampler = WeightedRandomSampler(
+        weights=sample_weights,
+        num_samples=len(sample_weights),
+        replacement=True,   # Required: minority classes need repeated sampling
+    )
+
+    print(
+        f"[sampler] WeightedRandomSampler built for {len(sample_weights):,} training samples "
+        f"across {num_classes} classes."
+    )
+    return sampler
+
+
 # ─── Train / Val / Test splitter ─────────────────────────────────────────────
 
 def build_splits(
@@ -249,6 +338,8 @@ def build_dataloaders(
     batch_size: int = 32,
     num_workers: int = 4,
     pin_memory: bool = True,
+    use_weighted_sampler: bool = False,
+    class_counts: Optional[dict] = None,
 ) -> Tuple[DataLoader, DataLoader, DataLoader]:
     """
     Wrap Subset datasets in DataLoaders.
@@ -267,6 +358,16 @@ def build_dataloaders(
         If True, DataLoader copies tensors to pinned (page-locked) CUDA
         memory before returning them, which speeds up host→GPU transfers.
         Automatically ignored when no GPU is available.
+    use_weighted_sampler : bool
+        If True, build a WeightedRandomSampler from ``class_counts`` and
+        attach it to the training DataLoader so minority classes are
+        oversampled.  Default False (uniform sampling).
+        NOTE: sampler and shuffle=True are mutually exclusive in PyTorch —
+        when use_weighted_sampler=True, shuffle is automatically disabled
+        for the train loader.  val/test loaders are never affected.
+    class_counts : dict, optional
+        {class_name: image_count} from ``check_class_imbalance()`` or
+        ``inspect_dataset()``.  Required when use_weighted_sampler=True.
 
     Returns
     -------
@@ -275,15 +376,40 @@ def build_dataloaders(
     # Detect whether CUDA is available; only pin memory when using GPU
     use_pin_memory = pin_memory and torch.cuda.is_available()
 
-    train_loader = DataLoader(
-        train_dataset,
-        batch_size=batch_size,
-        shuffle=True,          # Shuffle training data every epoch
-        num_workers=num_workers,
-        pin_memory=use_pin_memory,
-        drop_last=True,        # Drop the last incomplete batch for stable BN stats
-    )
+    # ── Training DataLoader ───────────────────────────────────────────────────
+    if use_weighted_sampler:
+        if class_counts is None:
+            raise ValueError(
+                "class_counts must be provided when use_weighted_sampler=True. "
+                "Call check_class_imbalance() or inspect_dataset() first and "
+                "pass the returned dict here."
+            )
+        sampler = build_weighted_sampler(train_dataset, class_counts)
+        # sampler and shuffle=True are mutually exclusive in PyTorch;
+        # the sampler already handles ordering — do NOT pass shuffle=True.
+        train_loader = DataLoader(
+            train_dataset,
+            batch_size=batch_size,
+            sampler=sampler,       # WeightedRandomSampler (replaces shuffle)
+            num_workers=num_workers,
+            pin_memory=use_pin_memory,
+            drop_last=True,        # Drop the last incomplete batch for stable BN stats
+        )
+        print("[dataloaders] Train loader: WeightedRandomSampler active (shuffle disabled).")
+    else:
+        train_loader = DataLoader(
+            train_dataset,
+            batch_size=batch_size,
+            shuffle=True,          # Shuffle training data every epoch
+            num_workers=num_workers,
+            pin_memory=use_pin_memory,
+            drop_last=True,        # Drop the last incomplete batch for stable BN stats
+        )
+        print("[dataloaders] Train loader: uniform shuffle (no sampler).")
 
+    # ── Val / Test DataLoaders ────────────────────────────────────────────────
+    # Always unweighted and unshuffled: we evaluate on the true, natural class
+    # distribution so metrics reflect real-world deployment conditions.
     val_loader = DataLoader(
         val_dataset,
         batch_size=batch_size,
