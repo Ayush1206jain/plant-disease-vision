@@ -1,5 +1,5 @@
 """
-train.py — Training & Evaluation Loop for VisionServe
+train.py – Training & Evaluation Loop for VisionServe
 ======================================================
 
 Implements a configurable, device-agnostic training loop compatible with
@@ -10,6 +10,10 @@ Key design choices:
 - **Two-phase fine-tuning**: warm-up epochs train only the classification
   head; subsequent epochs unfreeze the full backbone at a 10x lower LR.
   Prevents catastrophic forgetting of pretrained ImageNet features.
+
+- **Generic head detection**: Phase 2 detects whether the model uses
+  ``.fc`` (ResNet family) or ``.classifier`` (EfficientNet family) so the
+  same training loop works for both architectures without modification.
 
 - **Checkpoint on val accuracy**: directly optimises the deployment metric.
   Val loss can decrease while accuracy plateaus (logit magnitude adjustment),
@@ -26,15 +30,27 @@ Key design choices:
 - **evaluate_test_set()** (Day 3): full held-out test evaluation with
   accuracy, macro precision/recall/F1, and per-class breakdown via sklearn.
 
+- **get_model_size_mb()** (Day 4): file size of a saved checkpoint.
+
+- **benchmark_inference_latency()** (Day 4): CPU latency benchmark with
+  warm-up passes and percentile statistics.
+
+- **save_classification_report_csv()** (Day 4): per-class P/R/F1 CSV
+  generated from evaluate_test_set() results via pandas.
+
 Usage (CLI):
     python src/train.py --data_root data/plantvillage --epochs 15 --device cuda
     python src/train.py --data_root data/plantvillage --smoke_test
 
 Usage (import):
-    from src.train import run_training, evaluate_test_set
+    from src.train import (
+        run_training, evaluate_test_set,
+        get_model_size_mb, benchmark_inference_latency,
+        save_classification_report_csv,
+    )
     history = run_training(model, train_loader, val_loader, ...)
     results = evaluate_test_set(model, test_loader, device)
-"""
+"""""
 
 import argparse
 import os
@@ -256,12 +272,35 @@ def run_training(
             for param in model.parameters():
                 param.requires_grad = True
 
+            # ── Generic head detection (Day 3 fix) ─────────────────────────
+            # ResNet family: head is model.fc (single Linear).
+            # EfficientNet family: head is model.classifier (Sequential).
+            # Hardcoding "fc" caused AttributeError on EfficientNet-B0.
+            if hasattr(model, "fc"):
+                head_attr   = "fc"
+                head_params = list(model.fc.parameters())
+            elif hasattr(model, "classifier"):
+                head_attr   = "classifier"
+                head_params = list(model.classifier.parameters())
+            else:
+                raise AttributeError(
+                    "Cannot locate model head: expected 'fc' (ResNet) or "
+                    "'classifier' (EfficientNet). "
+                    f"Available top-level attrs: "
+                    f"{[n for n, _ in model.named_children()]}"
+                )
+
             # Two param groups: lower LR for backbone, higher for head
             backbone_params = [
                 p for name, p in model.named_parameters()
-                if "fc" not in name
+                if not name.startswith(head_attr)
             ]
-            head_params = list(model.fc.parameters())
+
+            print(
+                f"  [Phase 2] Head attribute: '{head_attr}' | "
+                f"backbone params: {len(backbone_params)} tensors | "
+                f"head params: {len(head_params)} tensors"
+            )
 
             optimizer = torch.optim.AdamW(
                 [
@@ -500,6 +539,201 @@ def evaluate_test_set(
         "all_preds":        all_preds,
         "all_labels":       all_labels,
     }
+
+
+# ─── Day 4: Model size + latency benchmarking ────────────────────────────────
+
+def get_model_size_mb(checkpoint_path: str) -> float:
+    """
+    Return the file size of a saved checkpoint in megabytes.
+
+    Used in the Day 4 model comparison table to compare ResNet-18 (~44 MB)
+    vs EfficientNet-B0 (~20 MB) on-disk footprint.  A smaller checkpoint
+    means a smaller Docker image and faster cold-start on the inference
+    server.
+
+    Parameters
+    ----------
+    checkpoint_path : str
+        Path to the .pth file saved by ``_save_checkpoint()``.
+
+    Returns
+    -------
+    size_mb : float
+        File size in megabytes (1 MB = 1,048,576 bytes).
+    """
+    size_bytes = os.path.getsize(checkpoint_path)
+    size_mb    = size_bytes / (1024 ** 2)
+    print(f"[size] {checkpoint_path}: {size_mb:.1f} MB")
+    return size_mb
+
+
+def benchmark_inference_latency(
+    model: nn.Module,
+    input_size: Tuple[int, ...] = (1, 3, 224, 224),
+    device: str = "cpu",
+    num_warmup: int = 10,
+    num_runs: int = 100,
+) -> Dict[str, float]:
+    """
+    Benchmark single-image CPU inference latency for a trained model.
+
+    Why measure on CPU?
+    -------------------
+    The FastAPI inference service runs on CPU in the initial free-tier
+    deployment (no GPU inference server).  Benchmarking GPU latency would
+    be irrelevant for comparing models on the deployment target.
+
+    Why warm-up passes?
+    -------------------
+    PyTorch can perform lazy initialisation of CUDA kernels, memory
+    allocators, or JIT compilation on the first forward pass.  Warm-up
+    passes absorb this one-time cost so that ``num_runs`` timed passes
+    measure steady-state latency only.
+
+    Parameters
+    ----------
+    model : nn.Module
+        Loaded and eval()-mode model.  Must already be on ``device``
+        (call ``model.to(device)`` before this function).
+    input_size : tuple
+        Shape of the input tensor including batch dimension.
+        Default (1, 3, 224, 224) = one 224×224 RGB image.
+    device : str
+        Inference device.  Default 'cpu' matches deployment target.
+    num_warmup : int
+        Number of untimed forward passes to run first (default 10).
+    num_runs : int
+        Number of timed forward passes (default 100).
+
+    Returns
+    -------
+    stats : dict with keys:
+        'mean_ms'   : float  – mean latency in milliseconds
+        'median_ms' : float  – median latency
+        'std_ms'    : float  – standard deviation
+        'p95_ms'    : float  – 95th-percentile latency
+        'num_runs'  : int    – number of timed runs
+        'device'    : str    – device used
+    """
+    import numpy as _np
+
+    _device  = torch.device(device)
+    model    = model.to(_device)
+    model.eval()
+    dummy    = torch.randn(*input_size).to(_device)
+
+    # ── Warm-up (untimed) ────────────────────────────────────────────────────
+    with torch.no_grad():
+        for _ in range(num_warmup):
+            _ = model(dummy)
+
+    # ── Timed runs ───────────────────────────────────────────────────────────
+    latencies_ms: List[float] = []
+    with torch.no_grad():
+        for _ in range(num_runs):
+            t0 = time.perf_counter()
+            _  = model(dummy)
+            latencies_ms.append((time.perf_counter() - t0) * 1000)
+
+    lat = _np.array(latencies_ms)
+    stats = {
+        "mean_ms":   float(_np.mean(lat)),
+        "median_ms": float(_np.median(lat)),
+        "std_ms":    float(_np.std(lat)),
+        "p95_ms":    float(_np.percentile(lat, 95)),
+        "num_runs":  num_runs,
+        "device":    device,
+    }
+
+    print(
+        f"[latency] {num_runs} runs on {device} | "
+        f"mean={stats['mean_ms']:.1f}ms  "
+        f"median={stats['median_ms']:.1f}ms  "
+        f"p95={stats['p95_ms']:.1f}ms  "
+        f"std={stats['std_ms']:.1f}ms"
+    )
+    return stats
+
+
+# ─── Day 4: Classification report CSV export ─────────────────────────────────
+
+def save_classification_report_csv(
+    test_results: Dict[str, object],
+    class_names: List[str],
+    save_path: str,
+) -> None:
+    """
+    Export a per-class precision/recall/F1 table to CSV from test results.
+
+    Takes the dict returned by ``evaluate_test_set()`` (which contains
+    ``all_preds`` and ``all_labels`` lists) and regenerates the per-class
+    metrics using ``sklearn.metrics.classification_report(output_dict=True)``
+    so that numeric class indices are mapped back to human-readable class
+    names.  The resulting DataFrame is saved as a CSV via pandas.
+
+    Why not parse the text report?
+    --------------------------------
+    The text ``classification_report`` string requires fragile string parsing
+    to extract numeric values.  Using ``output_dict=True`` returns a clean
+    dict that maps directly to a DataFrame — no parsing errors, no alignment
+    issues with long class names.
+
+    Parameters
+    ----------
+    test_results : dict
+        Dict returned by ``evaluate_test_set()``.  Must contain keys:
+        ``'all_preds'`` (List[int]) and ``'all_labels'`` (List[int]).
+    class_names : List[str]
+        Human-readable class labels in label-index order (i.e.
+        ``class_names[i]`` is the name for integer label ``i``).
+        Typically obtained via ``ImageFolder.classes``.
+    save_path : str
+        Destination CSV path.  Parent directory is created if absent.
+
+    Output columns
+    --------------
+    class_name, precision, recall, f1-score, support
+    """
+    try:
+        import pandas as pd
+        from sklearn.metrics import classification_report as _clf_report
+    except ImportError as exc:
+        raise ImportError(
+            "pandas and scikit-learn are required for "
+            "save_classification_report_csv(). "
+            "Install with: pip install pandas scikit-learn"
+        ) from exc
+
+    all_preds:  List[int] = test_results["all_preds"]   # type: ignore[assignment]
+    all_labels: List[int] = test_results["all_labels"]  # type: ignore[assignment]
+
+    report_dict = _clf_report(
+        all_labels,
+        all_preds,
+        target_names=class_names,
+        output_dict=True,
+        zero_division=0,
+    )
+
+    # Build per-class rows only (exclude 'accuracy', 'macro avg', 'weighted avg')
+    rows = []
+    for cls_name in class_names:
+        if cls_name in report_dict:
+            row = report_dict[cls_name]
+            rows.append({
+                "class_name": cls_name,
+                "precision":  round(row["precision"],  4),
+                "recall":     round(row["recall"],     4),
+                "f1-score":   round(row["f1-score"],   4),
+                "support":    int(row["support"]),
+            })
+
+    df = pd.DataFrame(rows)
+
+    os.makedirs(os.path.dirname(os.path.abspath(save_path)), exist_ok=True)
+    df.to_csv(save_path, index=False)
+    print(f"[report] Classification report saved → {save_path} ({len(df)} classes)")
 
 
 # ─── Smoke-test DataLoader builder ───────────────────────────────────────────
