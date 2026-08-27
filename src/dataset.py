@@ -155,44 +155,49 @@ class PlantVillageDataset(Dataset):
 # ─── Weighted sampler factory ────────────────────────────────────────────────
 
 def build_weighted_sampler(
-    dataset: Dataset,
+    train_subset: Subset,
     class_counts: dict,
 ) -> WeightedRandomSampler:
     """
-    Build a WeightedRandomSampler that inversely weights each sample by its
-    class frequency, so minority classes are oversampled during training.
+    Build a WeightedRandomSampler that inversely weights each training sample
+    by its class frequency, so minority classes are oversampled during
+    training (with replacement) to roughly match majority class exposure per
+    epoch.
 
-    Each sample's weight = 1 / count_of_its_class.  All samples in the
-    same class get the same weight, so on average every class contributes
+    Each sample's weight = 1 / count_of_its_class.  All samples in the same
+    class receive the same weight, so on average every class contributes
     equally to each mini-batch regardless of how many raw images it has.
 
     Why replacement=True?
     ---------------------
-    Minority classes have fewer unique images than majority classes.  To
-    give them equal batch representation, they must be drawn more times
-    than they have distinct images — i.e., with replacement.  Without
-    replacement, the sampler would run out of minority-class indices before
-    a full epoch of majority-class images, which defeats the purpose.
+    Minority classes have fewer unique images than majority classes.  To give
+    them equal batch representation they must be drawn more times than they
+    have distinct images — i.e., with replacement.  Without replacement the
+    sampler would exhaust minority-class indices after a handful of draws and
+    could not continue filling an epoch's worth of samples.
 
     Why not class-weighted CrossEntropyLoss instead?
     -------------------------------------------------
-    Both approaches correct for imbalance, but via different mechanisms:
+    Both approaches correct for imbalance but via different mechanisms:
     - WeightedRandomSampler rebalances at the *data level*: each mini-batch
       has a roughly uniform class distribution, so the model sees rare
       classes as frequently as common ones throughout training.
     - Class-weighted loss rebalances at the *gradient level*: rare classes
       receive a larger loss multiplier, but the model still processes
-      imbalanced batches — majority-class images still dominate the forward
-      pass and batch statistics (e.g. BatchNorm running mean/std).
-    For severe imbalance (>10x ratio), oversampling via WeightedRandomSampler
-    is generally more effective because it shapes what the model *sees*, not
-    just how hard it gets penalised for mistakes.
+      imbalanced batches — majority-class images dominate the forward pass
+      and BatchNorm running statistics.
+    For severe imbalance (>10x ratio), oversampling is generally more
+    effective because it shapes what the model *sees*, not just how hard
+    it is penalised for mistakes on minority classes.
 
     Parameters
     ----------
-    dataset : Dataset
-        The training Subset returned by ``build_splits``.  Must expose a
-        ``.dataset.samples`` attribute (true for Subset wrapping ImageFolder).
+    train_subset : torch.utils.data.Subset
+        The training split returned by ``build_splits()``.  Must expose
+        ``.dataset`` (the underlying dataset with ``.samples`` and
+        ``.class_to_idx``) and ``.indices`` (the indices belonging to this
+        split).  Both raw ``ImageFolder`` and ``PlantVillageDataset``
+        wrappers (which expose ``._base``) are handled automatically.
     class_counts : dict
         {class_name: image_count} as returned by ``check_class_imbalance()``
         or ``inspect_dataset()`` in utils.py.
@@ -200,30 +205,31 @@ def build_weighted_sampler(
     Returns
     -------
     sampler : WeightedRandomSampler
-        Drop-in replacement for shuffle=True in the training DataLoader.
+        Drop-in replacement for ``shuffle=True`` in the training DataLoader.
         Pass as ``sampler=sampler`` and omit ``shuffle=True``.
     """
-    # Resolve the underlying ImageFolder from a Subset wrapper
-    base_dataset = dataset.dataset if isinstance(dataset, Subset) else dataset
-    indices      = dataset.indices  if isinstance(dataset, Subset) else list(range(len(dataset)))
+    # ── Resolve .samples and .class_to_idx from the underlying dataset ────────
+    # build_splits() wraps a raw ImageFolder in a Subset, so .dataset is the
+    # ImageFolder itself.  If the user instead wrapped PlantVillageDataset
+    # (which stores the ImageFolder as ._base), we unwrap one level further.
+    base_dataset = train_subset.dataset
+    if hasattr(base_dataset, "_base"):          # PlantVillageDataset wrapper
+        samples      = base_dataset._base.samples
+        class_to_idx = base_dataset._base.class_to_idx
+    else:                                       # raw ImageFolder
+        samples      = base_dataset.samples
+        class_to_idx = base_dataset.class_to_idx
 
-    # Build a per-class weight tensor: weight[class_idx] = 1 / count
-    # class_counts is keyed by class name; map to the integer class indices
-    # using the ImageFolder's class_to_idx mapping.
-    class_to_idx: dict = base_dataset.class_to_idx
-    num_classes        = len(class_to_idx)
+    idx_to_class = {v: k for k, v in class_to_idx.items()}
+    num_classes  = len(class_to_idx)
 
-    # Initialise all weights to 1.0 (fallback for any class not in class_counts)
-    class_weights = torch.ones(num_classes, dtype=torch.float)
-    for class_name, count in class_counts.items():
-        if class_name in class_to_idx and count > 0:
-            class_weights[class_to_idx[class_name]] = 1.0 / count
-
-    # Assign each sample in the training split its class weight
-    sample_weights = torch.tensor(
-        [class_weights[base_dataset.samples[i][1]].item() for i in indices],
-        dtype=torch.float,
-    )
+    # ── Assign each training sample its inverse-frequency weight ──────────────
+    # Only samples whose global index is in train_subset.indices are included.
+    train_labels   = [samples[i][1] for i in train_subset.indices]
+    sample_weights = [
+        1.0 / class_counts[idx_to_class[label]]
+        for label in train_labels
+    ]
 
     sampler = WeightedRandomSampler(
         weights=sample_weights,
@@ -232,8 +238,8 @@ def build_weighted_sampler(
     )
 
     print(
-        f"[sampler] WeightedRandomSampler built for {len(sample_weights):,} training samples "
-        f"across {num_classes} classes."
+        f"[sampler] WeightedRandomSampler built — "
+        f"{len(sample_weights):,} training samples across {num_classes} classes."
     )
     return sampler
 

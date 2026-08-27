@@ -10,6 +10,7 @@ Provides:
 - show_sample_images()     : grid display of random samples per class
 - plot_training_curves()   : loss + accuracy vs epoch curves (Day 2)
 - verify_dataloader()      : shape/dtype sanity check on a DataLoader
+- plot_confusion_matrix()  : confusion matrix heatmap from test predictions (Day 4)
 """
 
 import random
@@ -535,3 +536,83 @@ def plot_training_curves(
         plt.show()
     plt.close(fig)
 
+
+# ─── Confusion matrix plotter (Day 4) ────────────────────────────────────────
+
+def plot_confusion_matrix(
+    all_labels: List[int],
+    all_preds: List[int],
+    class_names: List[str],
+    save_path: str,
+    title: str = "Confusion Matrix",
+) -> None:
+    """
+    Build and save a confusion matrix heatmap from raw prediction lists.
+
+    Accepts ``all_labels`` and ``all_preds`` directly from the dict returned
+    by ``evaluate_test_set()`` — no re-running inference required.
+
+    Design choices
+    --------------
+    - **Matplotlib Agg backend**: set before any figure creation so this
+      function is safe to call from headless training scripts, Colab cells,
+      and FastAPI workers alike — no display connection required.
+    - **Figure scaling**: figure size scales with the number of classes so
+      that class labels remain readable at both 15-class (small dataset)
+      and 38-class (full PlantVillage) scale.
+    - **90-degree x-axis labels**: long PlantVillage class names (e.g.
+      ``Tomato_Spider_mites_Two_spotted_spider_mite``) would overlap
+      horizontally; rotating 90° keeps them legible.
+    - **150 DPI**: high enough for reports and README embedding without
+      producing excessively large files.
+    - Uses ``sklearn.metrics.ConfusionMatrixDisplay`` which handles the
+      normalisation, colour mapping, and annotation internally — no manual
+      ``imshow`` wiring needed.
+
+    Parameters
+    ----------
+    all_labels : List[int]
+        Ground-truth class indices (``test_results['all_labels']``).
+    all_preds : List[int]
+        Predicted class indices (``test_results['all_preds']``).
+    class_names : List[str]
+        Human-readable label strings in index order (``ImageFolder.classes``).
+    save_path : str
+        Output file path (PNG).  Parent directory is created if absent.
+    title : str
+        Figure title shown above the matrix.
+    """
+    matplotlib.use("Agg")  # Non-interactive backend; safe for headless runs
+
+    try:
+        from sklearn.metrics import confusion_matrix, ConfusionMatrixDisplay
+    except ImportError as exc:
+        raise ImportError(
+            "scikit-learn is required for plot_confusion_matrix(). "
+            "Install with: pip install scikit-learn"
+        ) from exc
+
+    num_classes = len(class_names)
+
+    # Figure size scales with class count: gives ~0.6 in per class,
+    # floored at 10 in so small datasets still look clean.
+    fig_dim = max(10, num_classes * 0.6)
+
+    cm  = confusion_matrix(all_labels, all_preds)
+    disp = ConfusionMatrixDisplay(confusion_matrix=cm, display_labels=class_names)
+
+    fig, ax = plt.subplots(figsize=(fig_dim, fig_dim))
+    disp.plot(
+        ax=ax,
+        xticks_rotation=90,      # Rotate x-axis labels for long class names
+        colorbar=True,
+        cmap="Blues",
+    )
+
+    ax.set_title(title, fontsize=13, fontweight="bold", pad=14)
+    plt.tight_layout()
+
+    os.makedirs(os.path.dirname(os.path.abspath(save_path)), exist_ok=True)
+    plt.savefig(save_path, dpi=150, bbox_inches="tight")
+    print(f"[plot] Confusion matrix saved → {save_path}")
+    plt.close(fig)
