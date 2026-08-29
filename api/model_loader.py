@@ -76,7 +76,7 @@ MODEL_CHECKPOINT_PATH: str = os.environ.get(
 # Preferred: a JSON array file produced by scripts/export_class_names.py.
 # Does not require the training dataset to be present at inference time.
 CLASS_NAMES_PATH: str = os.environ.get(
-    "CLASS_NAMES_PATH", ""
+    "CLASS_NAMES_PATH", "models/class_names_38.json"
 )
 # Fallback: scan this directory for class subfolders (requires full dataset).
 DATA_ROOT: str = os.environ.get(
@@ -194,7 +194,7 @@ def build_model_for_inference() -> Tuple[nn.Module, List[str], torch.device]:
 
     Steps:
       1. Auto-detect device.
-      2. Load class names — from CLASS_NAMES_PATH (JSON file) if set,
+      2. Load class names — from CLASS_NAMES_PATH (JSON file) if set and exists,
          otherwise fall back to scanning DATA_ROOT (requires dataset on disk).
       3. Instantiate the architecture with the correct num_classes.
          finetune_mode="full_finetune" is used here so ALL parameters are
@@ -231,10 +231,14 @@ def build_model_for_inference() -> Tuple[nn.Module, List[str], torch.device]:
 
     # ── Load class names ──────────────────────────────────────────────────────
     # Preferred: CLASS_NAMES_PATH points to the small JSON file produced by
-    # scripts/export_class_names.py — no dataset required at inference time.
-    # Fallback: scan DATA_ROOT live — requires the full training dataset.
-    if CLASS_NAMES_PATH:
-        class_names = _load_class_names_from_json(CLASS_NAMES_PATH)
+    # scripts/export_class_names.py (defaults to models/class_names_38.json).
+    # Fallback: scan DATA_ROOT live if neither default nor custom JSON exists.
+    resolved_json_path = CLASS_NAMES_PATH
+    if resolved_json_path and not os.path.isabs(resolved_json_path):
+        resolved_json_path = os.path.join(_PROJECT_ROOT, resolved_json_path)
+
+    if resolved_json_path and os.path.isfile(resolved_json_path):
+        class_names = _load_class_names_from_json(resolved_json_path)
         num_classes = len(class_names)
         print(
             f"[model_loader] CLASS_NAMES_PATH: '{CLASS_NAMES_PATH}' | "
@@ -242,7 +246,7 @@ def build_model_for_inference() -> Tuple[nn.Module, List[str], torch.device]:
         )
     else:
         print(
-            "[model_loader] WARNING: CLASS_NAMES_PATH not set. "
+            f"[model_loader] WARNING: Class names JSON not found at '{CLASS_NAMES_PATH}'. "
             "Falling back to DATA_ROOT directory scan. "
             "This requires the full training dataset to be present — "
             "not suitable for production containers. "

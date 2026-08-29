@@ -114,7 +114,7 @@ The API is configured entirely via environment variables — no code changes nee
 |---|---|---|
 | `MODEL_ARCHITECTURE` | `resnet18` | `"resnet18"` or `"efficientnet_b0"` |
 | `MODEL_CHECKPOINT_PATH` | `models/resnet18_38class_balanced.pth` | Path to `.pth` checkpoint |
-| `CLASS_NAMES_PATH` | *(not set)* | **Preferred** — path to `models/class_names_38.json` (see below) |
+| `CLASS_NAMES_PATH` | `models/class_names_38.json` | Path to class names JSON array (falls back to `DATA_ROOT` if absent) |
 | `DATA_ROOT` | `dataset/archive/PlantVillage/PlantVillage` | Fallback: dataset root for live directory scan (requires full dataset) |
 
 ### Swap to EfficientNet-B0 (once checkpoint is available):
