@@ -31,8 +31,12 @@ ipykernel>=6.25.0
 # torchmetrics>=1.2.0            # torchmetrics-style accuracy/F1/etc.
 
 # ============================================================
-# Future days — inference service & deployment (do NOT install yet)
+# Day 5+ — FastAPI inference service & testing
 # ============================================================
-# fastapi>=0.104.0
-# uvicorn[standard]>=0.23.0
-# python-multipart>=0.0.6
+fastapi>=0.104.0
+uvicorn[standard]>=0.23.0
+python-multipart>=0.0.6       # required for multipart/form-data file uploads
+pytest>=7.4.0                 # test runner
+httpx>=0.25.0                 # required by FastAPI TestClient
+httpx2>=0.28.0                # newer httpx for FastAPI TestClient (avoids deprecation)
+scikit-learn>=1.3.0           # imported by src/dataset.py at module level
